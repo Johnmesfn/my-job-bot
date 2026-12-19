@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      reset_seen:
+        description: "Clear seen_jobs.json and re-scan"
+        required: false
+        default: "true"
+        type: string
 
 permissions:
   contents: write
@@ -21,10 +27,11 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RESET_SEEN: ${{ inputs.reset_seen || 'false' }}
       - name: Save seen jobs
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add seen_jobs.json || true
+          git add seen_jobs.json
           git diff --staged --quiet || git commit -m "Update seen jobs"
           git push
