@@ -8,7 +8,7 @@ on:
       reset_seen:
         description: "Clear seen_jobs.json and re-scan"
         required: false
-        default: "true"
+        default: "false"
         type: string
 
 permissions:
