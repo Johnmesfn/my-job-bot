@@ -2,7 +2,7 @@ name: Job Alert Bot
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       reset_seen:
@@ -18,7 +18,7 @@ jobs:
   check-jobs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -32,6 +32,10 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
+          touch seen_jobs.json
           git add seen_jobs.json
-          git diff --staged --quiet || git commit -m "Update seen jobs"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Update seen jobs"
+            git pull --rebase --autostash origin HEAD || true
+            git push
+          fi
