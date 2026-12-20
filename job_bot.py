@@ -2,10 +2,13 @@ import html
 import json
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -38,16 +41,30 @@ BOOST_REGIONS = ("worldwide", "anywhere", "global", "emea", "africa", "ethiopia"
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
+TELEGRAM_SESSION = requests.Session()
+_retry = Retry(
+    total=4,
+    backoff_factor=1.5,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=("POST",),
+    raise_on_status=False,
+)
+TELEGRAM_SESSION.mount("https://", HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=_retry))
+
 
 def load_seen():
     if RESET_SEEN or not os.path.exists(SEEN_FILE):
         return set()
-    with open(SEEN_FILE, "r") as f:
-        return set(json.load(f))
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
 
 
 def save_seen(seen):
-    with open(SEEN_FILE, "w") as f:
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen)[-600:], f, indent=2)
 
 
@@ -108,39 +125,75 @@ def fetch_all():
     # JSON APIs
     for cat in ("software-dev", "data", "qa", "product"):
         try:
-            data = requests.get(f"https://remotive.com/api/remote-jobs?category={cat}", headers=HEADERS, timeout=15).json()
-            for j in data.get("jobs", []):
-                item = evaluate_job(j.get("title"), j.get("company_name"), j.get("candidate_required_location"), j.get("job_type"), j.get("description", ""), j.get("publication_date"))
+            resp = requests.get(
+                f"https://remotive.com/api/remote-jobs?category={cat}",
+                headers=HEADERS,
+                timeout=20,
+            )
+            resp.raise_for_status()
+            for j in resp.json().get("jobs", []):
+                item = evaluate_job(
+                    j.get("title"),
+                    j.get("company_name"),
+                    j.get("candidate_required_location"),
+                    j.get("job_type"),
+                    j.get("description", ""),
+                    j.get("publication_date"),
+                )
                 if item:
                     jobs.append({**item, "source": "Remotive", "url": j.get("url", "")})
         except Exception as e:
             print(f"[Remotive] {e}")
 
     try:
-        data = requests.get("https://jobicy.com/api/v2/remote-jobs?count=50", headers=HEADERS, timeout=15).json()
-        for j in data.get("jobs", []):
-            item = evaluate_job(j.get("jobTitle"), j.get("companyName"), j.get("jobGeo"), ", ".join(j.get("jobType", [])), j.get("jobExcerpt", ""), j.get("pubDate"))
+        resp = requests.get("https://jobicy.com/api/v2/remote-jobs?count=50", headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        for j in resp.json().get("jobs", []):
+            item = evaluate_job(
+                j.get("jobTitle"),
+                j.get("companyName"),
+                j.get("jobGeo"),
+                ", ".join(j.get("jobType", [])),
+                j.get("jobExcerpt", ""),
+                j.get("pubDate"),
+            )
             if item:
                 jobs.append({**item, "source": "Jobicy", "url": j.get("url", "")})
     except Exception as e:
         print(f"[Jobicy] {e}")
 
     try:
-        data = requests.get("https://www.arbeitnow.com/api/job-board-api", headers=HEADERS, timeout=15).json()
-        for j in data.get("data", []):
+        resp = requests.get("https://www.arbeitnow.com/api/job-board-api", headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        for j in resp.json().get("data", []):
             if not j.get("remote"):
                 continue
-            item = evaluate_job(j.get("title"), j.get("company_name"), j.get("location"), ", ".join(j.get("job_types", [])), j.get("description", ""), j.get("created_at"))
+            item = evaluate_job(
+                j.get("title"),
+                j.get("company_name"),
+                j.get("location"),
+                ", ".join(j.get("job_types", [])),
+                j.get("description", ""),
+                j.get("created_at"),
+            )
             if item:
                 jobs.append({**item, "source": "Arbeitnow", "url": j.get("url", "")})
     except Exception as e:
         print(f"[Arbeitnow] {e}")
 
     try:
-        data = requests.get("https://remoteok.com/api", headers=HEADERS, timeout=15).json()[1:]
-        for j in data:
+        resp = requests.get("https://remoteok.com/api", headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        for j in resp.json()[1:]:
             tags = " ".join(j.get("tags", []))
-            item = evaluate_job(j.get("position"), j.get("company"), j.get("location"), tags, j.get("description", ""), j.get("date"))
+            item = evaluate_job(
+                j.get("position"),
+                j.get("company"),
+                j.get("location"),
+                tags,
+                j.get("description", ""),
+                j.get("date"),
+            )
             if item:
                 jobs.append({**item, "source": "RemoteOK", "url": j.get("url", "")})
     except Exception as e:
@@ -154,17 +207,26 @@ def fetch_all():
     )
     for feed in wwr_feeds:
         try:
-            root = ET.fromstring(requests.get(feed, headers=HEADERS, timeout=15).content)
+            resp = requests.get(feed, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
             for el in root.findall("./channel/item"):
                 raw_title = el.findtext("title", "")
                 company, title = raw_title.split(":", 1) if ":" in raw_title else ("Check link", raw_title)
-                item = evaluate_job(title, company, el.findtext("region", "Worldwide"), "Remote", "", el.findtext("pubDate"))
+                item = evaluate_job(
+                    title,
+                    company,
+                    el.findtext("region", "Worldwide"),
+                    "Remote",
+                    "",
+                    el.findtext("pubDate"),
+                )
                 if item:
                     jobs.append({**item, "source": "WWR", "url": el.findtext("link", "")})
         except Exception as e:
             print(f"[WWR] {e}")
 
-    # Ethiopian boards (no bidding sites)
+    # Ethiopian boards (longer timeout; failures are skipped without aborting)
     et_boards = (
         ("HaHuJobs", "https://www.hahu.jobs/jobs", r"/jobs?/[a-zA-Z0-9_-]{4,}", "https://www.hahu.jobs"),
         ("Ethiojobs", "https://ethiojobs.net/jobs/it-computer-science-and-software-engineering", r"/job/[a-zA-Z0-9_-]+", "https://ethiojobs.net"),
@@ -172,7 +234,9 @@ def fetch_all():
     )
     for source, url, pattern, base in et_boards:
         try:
-            soup = BeautifulSoup(requests.get(url, headers=HEADERS, timeout=15).text, "html.parser")
+            resp = requests.get(url, headers=HEADERS, timeout=30)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
             for a in soup.find_all("a", href=True):
                 title = " ".join(a.get_text(strip=True).split())
                 if 6 <= len(title) <= 120 and re.search(pattern, a["href"], re.I):
@@ -207,9 +271,22 @@ def send_job(job):
     if url.startswith("https://"):
         payload["reply_markup"] = {"inline_keyboard": [[{"text": "[>] Apply Now", "url": url}]]}
 
-    resp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload, timeout=10)
-    if not resp.ok:
-        print(f"[Telegram] {resp.status_code}: {resp.text}")
+    endpoint = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    for attempt in range(1, 4):
+        try:
+            resp = TELEGRAM_SESSION.post(endpoint, json=payload, timeout=25)
+            if resp.ok:
+                return True
+            print(f"[Telegram] {resp.status_code}: {resp.text}")
+            if resp.status_code == 429:
+                retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
+                time.sleep(retry_after)
+                continue
+            return False
+        except requests.RequestException as e:
+            print(f"[Telegram attempt {attempt}/3] {e}")
+            time.sleep(2 * attempt)
+    return False
 
 
 if __name__ == "__main__":
@@ -220,9 +297,12 @@ if __name__ == "__main__":
             deduped[j["url"]] = j
 
     batch = sorted(deduped.values(), key=lambda x: (x["score"], x["posted"]), reverse=True)[:MAX_ALERTS]
+    sent_count = 0
     for job in batch:
-        send_job(job)
-        seen.add(job["url"])
+        if send_job(job):
+            seen.add(job["url"])
+            sent_count += 1
+        time.sleep(0.5)
 
     save_seen(seen)
-    print(f"Sent {len(batch)} jobs (reset_seen={RESET_SEEN}).")
+    print(f"Sent {sent_count}/{len(batch)} jobs (reset_seen={RESET_SEEN}).")
